@@ -1,0 +1,8 @@
+"Check","Result"
+"Records imported, education / income","52 / 52"
+"Rows with missing values, education / income","0 / 0"
+"Repeated state keys, education / income","0 / 0"
+"Census annotation codes (negative values)","0"
+"Records removed (D.C. and Puerto Rico)","2"
+"Unmatched state keys, education / income","0 / 0"
+"States after the join / with matching names","50 / 50"

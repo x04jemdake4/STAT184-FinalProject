@@ -1,0 +1,382 @@
+---
+title: "College Degrees and Household Income Across U.S. States"
+author: "Ryan Broadhurst, Student ID: 963000483"
+format:
+  pdf:
+    toc: false
+    number-sections: false
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: setup
+library(dplyr)
+library(ggplot2)
+library(jsonlite)
+
+theme_set(theme_minimal(base_size = 10))
+dir.create("results", showWarnings = FALSE)
+
+# Format a number with a fixed number of decimals for the report text
+fmt <- function(x, digits = 1) formatC(x, digits = digits, format = "f")
+```
+
+```{r}
+#| label: import
+# Each raw file is a JSON array of arrays from the Census API.
+# fromJSON() turns it into a character matrix; row 1 holds the column names.
+edu_json <- fromJSON("data/raw/acs2025_education_by_state.json")
+inc_json <- fromJSON("data/raw/acs2025_income_by_state.json")
+
+edu_raw <- as.data.frame(edu_json[-1, ])
+names(edu_raw) <- edu_json[1, ]
+inc_raw <- as.data.frame(inc_json[-1, ])
+names(inc_raw) <- inc_json[1, ]
+
+# Inspect the imported tables: dimensions and column types
+edu_dim <- dim(edu_raw)
+inc_dim <- dim(inc_raw)
+edu_types <- vapply(edu_raw, class, character(1))
+inc_types <- vapply(inc_raw, class, character(1))
+stopifnot(edu_dim[2] == 4, inc_dim[2] == 4,
+          all(edu_types == "character"), all(inc_types == "character"))
+```
+
+```{r}
+#| label: prepare
+# Keep the columns needed for the question and give them clear names.
+# The Census API stores every value as text, so the estimates are converted
+# to numbers. The FIPS code stays as text so leading zeros ("01") are kept.
+education <- edu_raw |>
+  transmute(state_fips = state,
+            state_name = NAME,
+            bach_pct = as.numeric(S1501_C02_015E),
+            bach_moe = as.numeric(S1501_C02_015M))
+
+income <- inc_raw |>
+  transmute(state_fips = state,
+            income_name = NAME,
+            median_income = as.numeric(B19013_001E),
+            income_moe = as.numeric(B19013_001M))
+
+# Checks before cleaning: missing values, repeated keys, and Census
+# annotation codes (large negative numbers such as -666666666).
+edu_missing <- sum(!complete.cases(education))
+inc_missing <- sum(!complete.cases(income))
+edu_dup_keys <- education |> count(state_fips) |> filter(n > 1)
+inc_dup_keys <- income |> count(state_fips) |> filter(n > 1)
+edu_bad_codes <- sum(education$bach_pct < 0 | education$bach_moe < 0)
+inc_bad_codes <- sum(income$median_income < 0 | income$income_moe < 0)
+
+stopifnot(edu_missing == 0, inc_missing == 0,
+          nrow(edu_dup_keys) == 0, nrow(inc_dup_keys) == 0,
+          edu_bad_codes == 0, inc_bad_codes == 0,
+          all(education$bach_pct >= 0 & education$bach_pct <= 100),
+          all(income$median_income > 0))
+```
+
+```{r}
+#| label: clean
+# The question is about the 50 states. The files also contain the
+# District of Columbia (FIPS 11) and Puerto Rico (FIPS 72), which are removed.
+non_states <- c("11", "72")
+
+exclusions <- education |>
+  filter(state_fips %in% non_states) |>
+  select(state_fips, state_name) |>
+  mutate(reason = case_when(
+    state_fips == "11" ~ "Federal district, not a state",
+    state_fips == "72" ~ "U.S. territory, not a state"
+  ))
+
+education_states <- education |> filter(!state_fips %in% non_states)
+income_states <- income |> filter(!state_fips %in% non_states)
+
+stopifnot(nrow(exclusions) == 2,
+          nrow(education_states) == 50, nrow(income_states) == 50)
+
+# Keys that appear in one table but not the other
+unmatched_edu <- anti_join(education_states, income_states,
+                           by = join_by(state_fips))
+unmatched_inc <- anti_join(income_states, education_states,
+                           by = join_by(state_fips))
+stopifnot(nrow(unmatched_edu) == 0, nrow(unmatched_inc) == 0)
+```
+
+## Question and data
+
+**Scientific question:** Across all 50 U.S. states in 2025, did states with a higher share of adults holding a bachelor's degree have a higher median household income?
+
+A college degree is often described as a path to higher pay. If states with more graduates also have higher household incomes, that would show education is connected to how well a state's economy does. I expected a positive association. I examine two variables, the percent of adults age 25 and older with a bachelor's degree or higher and median household income, for the 50 U.S. states in the 2025 calendar year.
+
+### Two external datasets
+
+Both datasets are U.S. Census Bureau American Community Survey (ACS) 2025 1-year estimates, downloaded from the Census Data API on December 14, 2026. They are based on survey responses collected from January through December 2025. Each file is a separate Census table, so they must be joined to put both measures on one row.
+
+| Dataset | Fields used | Role in the analysis |
+|:-----------------------|:-----------------------|:-----------------------|
+| Table S1501: Educational Attainment [1] | FIPS code, name, % bachelor's or higher, margin of error | Education measure (predictor) |
+| Table B19013: Median Household Income [2] | FIPS code, name, median income, margin of error | Income measure (outcome) |
+
+### Variable meaning
+
+**One observation is one state in 2025.** In both raw files, one row is one area, identified by its two-digit state FIPS code. After cleaning and joining there are 50 rows, one per state.
+
+Bachelor's degree or higher is the percentage of the population age 25 and older whose highest degree is a bachelor's, master's, professional, or doctorate. Median household income is the middle household income over the past 12 months, in 2025 inflation-adjusted dollars. Each value is a survey estimate with a 90% margin of error. Both tables come from the same survey, year, and geography, so each state's two values line up in time and place, which is why the data can answer my question.
+
+## Data wrangling
+
+I read both JSON files with `fromJSON()`, which returns a character matrix whose first row holds the column names. Each imported table has `r edu_dim[1]` rows and `r edu_dim[2]` columns, all stored as text. I renamed the columns and converted the estimates and margins of error to numbers, keeping the FIPS code as text so "01" keeps its leading zero. I then checked for missing values, repeated state codes, Census annotation codes, percents outside 0 to 100, and non-positive incomes. I removed Puerto Rico and D.C. from the tables since my question is only about states.
+
+### Matching
+
+I matched on the state FIPS code instead of names. Before joining, `anti_join()` in both directions confirmed that no state appears in only one table.
+
+```{r}
+#| label: join
+#| echo: true
+states <- education_states |>
+  left_join(income_states, by = join_by(state_fips),
+            relationship = "one-to-one")
+```
+
+```{r}
+#| label: after-join
+# The state names from the two files should agree for every matched key.
+stopifnot(nrow(states) == 50,
+          all(states$state_name == states$income_name))
+```
+
+`relationship = "one-to-one"` makes R stop if a state matches more than one row, so the join cannot create extra rows. The state names from both files agree for all 50 rows (@tbl-audit).
+
+```{r}
+#| label: tbl-audit
+#| tbl-cap: "Data checks before and after the join."
+audit <- data.frame(
+  Check = c("Records imported, education / income",
+            "Rows with missing values, education / income",
+            "Repeated state keys, education / income",
+            "Census annotation codes (negative values)",
+            "Records removed (D.C. and Puerto Rico)",
+            "Unmatched state keys, education / income",
+            "States after the join / with matching names"),
+  Result = c(paste(nrow(education), "/", nrow(income)),
+             paste(edu_missing, "/", inc_missing),
+             paste(nrow(edu_dup_keys), "/", nrow(inc_dup_keys)),
+             edu_bad_codes + inc_bad_codes,
+             nrow(exclusions),
+             paste(nrow(unmatched_edu), "/", nrow(unmatched_inc)),
+             paste(nrow(states), "/",
+                   sum(states$state_name == states$income_name)))
+)
+knitr::kable(audit, align = c("l", "r"), booktabs = TRUE, format = "latex",
+             linesep = "")
+```
+
+```{r}
+#| label: transform
+#| echo: true
+states <- states |>
+  mutate(income_k = median_income / 1000,
+         income_moe_k = income_moe / 1000)
+```
+
+The `mutate()` step only changes income to \$1000 units. All 50 states are kept, since a very high or low value alone is not a reason to remove a state.
+
+## EDA
+
+```{r}
+#| label: summaries
+summary_table <- data.frame(
+  Variable = c("Bachelor's degree or higher (%)",
+               "Median household income ($1,000s)"),
+  Minimum = c(min(states$bach_pct), min(states$income_k)),
+  Median = c(median(states$bach_pct), median(states$income_k)),
+  Mean = c(mean(states$bach_pct), mean(states$income_k)),
+  Maximum = c(max(states$bach_pct), max(states$income_k)),
+  SD = c(sd(states$bach_pct), sd(states$income_k))
+)
+
+low_edu <- states |> filter(bach_pct == min(bach_pct))
+high_edu <- states |> filter(bach_pct == max(bach_pct))
+low_inc <- states |> filter(income_k == min(income_k))
+high_inc <- states |> filter(income_k == max(income_k))
+r_value <- cor(states$bach_pct, states$income_k)
+```
+
+@tbl-summary and @fig-distributions describe the 50 states. The bachelor's degree share ranges from **`r fmt(min(states$bach_pct))`% (`r low_edu$state_name`) to `r fmt(max(states$bach_pct))`% (`r high_edu$state_name`)**. Median household income ranges from **\$`r fmt(min(states$income_k))`k (`r low_inc$state_name`) to \$`r fmt(max(states$income_k))`k (`r high_inc$state_name`)**.
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Summary of the two variables across the 50 states."
+knitr::kable(summary_table, digits = 1, booktabs = TRUE, format = "latex",
+             linesep = "")
+```
+
+```{r}
+#| label: fig-distributions
+#| fig-pos: "H"
+#| fig-cap: "Distributions across the 50 states. The panels use different horizontal units and show state counts."
+#| fig-height: 1.6
+#| fig-width: 6.8
+histogram_data <- bind_rows(
+  data.frame(variable = "Bachelor's degree or higher (%)",
+             value = states$bach_pct),
+  data.frame(variable = "Median household income ($1,000s)",
+             value = states$income_k)
+)
+ggplot(histogram_data, aes(value)) +
+  geom_histogram(bins = 10, fill = "#287C8E", colour = "white") +
+  facet_wrap(~ variable, scales = "free_x", nrow = 1) +
+  labs(x = NULL, y = "Number of states") +
+  theme(panel.grid.minor = element_blank())
+```
+
+Both distributions have one main peak. The degree share is roughly symmetric around its median of `r fmt(median(states$bach_pct))`%. Income is slightly right-skewed: the mean (\$`r fmt(mean(states$income_k))`k) is above the median (\$`r fmt(median(states$income_k))`k) because `r sum(states$income_k > 100)` states are above \$100k.
+
+```{r}
+#| label: fig-relationship
+#| fig-pos: "H"
+#| fig-cap: "Bachelor's degree share and median household income. Each dot is one state."
+#| fig-height: 2.0
+#| fig-width: 6.8
+p_scatter <- ggplot(states, aes(bach_pct, income_k)) +
+  geom_point(colour = "#287C8E", size = 2.2, alpha = 0.85) +
+  labs(x = "Adults 25+ with a bachelor's degree or higher (%)",
+       y = "Median income ($1,000s)") +
+  theme(panel.grid.minor = element_blank())
+p_scatter
+```
+
+In @fig-relationship the points rise from left to right: states with more college graduates tend to have higher median incomes. The pattern looks close to a straight line with no clear curve, so a linear model seems to fit well. Some states, such as Alaska and Nevada, sit well above the trend. The Pearson correlation is `r fmt(r_value, 2)`, a strong positive linear association, but it does not establish causation.
+
+## Modeling
+
+I use median household income (\$1,000s) as the outcome and the bachelor's degree share as the predictor. A simple linear model fits the straight-line pattern in @fig-relationship and weights all 50 states equally.
+
+```{r}
+#| label: model
+#| echo: true
+fit_income <- lm(income_k ~ bach_pct, data = states)
+```
+
+```{r}
+#| label: model-results
+states <- states |>
+  mutate(fitted_k = fitted(fit_income),
+         residual_k = residuals(fit_income))
+
+b0 <- unname(coef(fit_income)[1])
+b1 <- unname(coef(fit_income)[2])
+r_squared <- summary(fit_income)$r.squared
+rmse_k <- sqrt(mean(states$residual_k^2))
+slope_ci <- confint(fit_income, "bach_pct", level = 0.95)
+
+largest_residuals <- states |>
+  arrange(desc(abs(residual_k))) |>
+  slice_head(n = 4) |>
+  select(state_name, bach_pct, income_k, fitted_k, residual_k)
+
+# States labeled in the plot: lowest and highest degree share,
+# and the largest positive and negative residuals
+label_states <- states |>
+  filter(bach_pct == min(bach_pct) | bach_pct == max(bach_pct) |
+           residual_k == max(residual_k) | residual_k == min(residual_k))
+```
+
+```{r}
+#| label: fig-fitted-line
+#| fig-cap: "The fitted least-squares line. Labeled states have the lowest and highest degree shares and the largest positive and negative residuals."
+#| fig-height: 2.2
+#| fig-width: 6.8
+p_scatter +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+              colour = "#C77032", linewidth = 0.9) +
+  geom_text(data = label_states, aes(label = state_name),
+            vjust = -0.9, size = 3) +
+  scale_x_continuous(expand = expansion(mult = 0.1)) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.12)))
+```
+
+The fitted equation is:
+
+$$\widehat{\text{income}} \text{ (\$1,000s)} = `r fmt(b0, 2)` + `r fmt(b1, 2)` \times \text{bachelor's share (\%)}.$$
+
+**Interpretation:** each additional percentage point of adults with a bachelor's degree is associated with about \$`r format(round(b1 * 1000), big.mark = ",")` higher fitted median household income. A 5-point difference, which is close to one standard deviation of the degree share, corresponds to about \$`r format(round(5 * b1 * 1000), big.mark = ",")`. The 95% confidence interval for the slope is \$`r format(round(slope_ci[1] * 1000), big.mark = ",")` to \$`r format(round(slope_ci[2] * 1000), big.mark = ",")` per percentage point.
+
+The intercept is far outside the data, so it has no practical meaning, and I do not use the line outside the observed range of `r fmt(min(states$bach_pct))`% to `r fmt(max(states$bach_pct))`%.
+
+For quality checks, $R^2$ = `r fmt(r_squared, 3)`, so the degree share accounts for about `r fmt(100 * r_squared)`% of the variation in median income across states. The RMSE is \$`r fmt(rmse_k)`k, about `r fmt(100 * rmse_k / sd(states$income_k), 0)`% of the \$`r fmt(sd(states$income_k))`k standard deviation of income, so the line roughly halves the typical error.
+
+## Model check
+
+```{r}
+#| label: fig-model-checks
+#| fig-pos: "H"
+#| fig-cap: "Checks of the linear model using all 50 states."
+#| fig-subcap:
+#|   - "Residuals versus fitted values"
+#|   - "Normal Q-Q plot"
+#| layout-ncol: 2
+#| fig-height: 1.8
+#| fig-width: 3.3
+ggplot(states, aes(fitted_k, residual_k)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey45") +
+  geom_point(colour = "#287C8E", size = 2, alpha = 0.85) +
+  labs(x = "Fitted income ($1,000s)", y = "Residual ($1,000s)") +
+  theme(panel.grid.minor = element_blank())
+
+ggplot(states, aes(sample = residual_k)) +
+  stat_qq(colour = "#287C8E", size = 2, alpha = 0.85) +
+  stat_qq_line(colour = "#C77032") +
+  labs(x = "Theoretical normal quantiles",
+       y = "Residual quantiles") +
+  theme(panel.grid.minor = element_blank())
+```
+
+A residual is a state's observed income minus its fitted value. The residual plot in @fig-model-checks shows no clear curve or funnel shape, which supports a straight line. However, the largest positive residuals are bigger than the largest negative ones, and the Q-Q plot bends upward in its upper tail, so the residuals are right-skewed and the normal assumption is not fully satisfied. This mainly affects the confidence interval, not the fitted line. With only 50 states, these plots give limited evidence.
+
+The largest residuals belong to Alaska, Hawaii, and Nevada, whose median incomes are about \$`r fmt(min(largest_residuals$residual_k[largest_residuals$residual_k > 0]))`k to \$`r fmt(max(largest_residuals$residual_k))`k above the line, while Vermont is about \$`r fmt(abs(min(states$residual_k)))`k below it. One possible reason is the high cost of living in Alaska and Hawaii, but this analysis does not test that.
+
+```{r}
+#| label: export
+# Save the cleaned and joined tables so results can be checked outside R
+write.csv(education, "data/acs2025_education_clean.csv", row.names = FALSE)
+write.csv(income, "data/acs2025_income_clean.csv", row.names = FALSE)
+write.csv(states, "results/states_joined_analysis.csv", row.names = FALSE)
+write.csv(exclusions, "results/exclusions.csv", row.names = FALSE)
+write.csv(audit, "results/data_checks.csv", row.names = FALSE)
+write.csv(summary_table, "results/descriptive_summary.csv", row.names = FALSE)
+write.csv(largest_residuals, "results/largest_residuals.csv",
+          row.names = FALSE)
+writeLines(capture.output(summary(fit_income)), "results/model_summary.txt")
+```
+
+## Findings and conclusion
+
+States with a higher share of adults holding a bachelor's degree had higher median household incomes in 2025, and the association was strong. The fitted slope was about \$`r format(round(b1 * 1000), big.mark = ",")` per percentage point, the correlation was `r fmt(r_value, 2)`, and the model accounted for `r fmt(100 * r_squared)`% of the variation across the 50 states. My original expectation of a positive association was supported.
+
+The line does not describe every state well. Nevada and Vermont had almost the same median income, even though Vermont's degree share was `r fmt(states$bach_pct[states$state_name == "Vermont"] - states$bach_pct[states$state_name == "Nevada"])` points higher.
+
+### Limits of the conclusion
+
+**States, not people.** Each observation is a whole state, so the result does not show how much a degree raises a single person's income.
+
+**Association, not cause.** Other differences, such as cost of living, may relate to both variables and are not in the model.
+
+**Survey estimates and one year.** Every value is a survey estimate. The largest margins of error are small next to the differences between states, but not zero. The data cover only 2025, and the 50 states are all states, not a random sample.
+
+**A simple model.** One predictor leaves part of the variation unexplained, and the line should not be used outside the observed range, for example for D.C. (`r fmt(education$bach_pct[education$state_fips == "11"])`%).
+
+## Reproducibility
+
+All code is in `Final_Project_Code.R` and this Quarto file, and it runs from a fresh R session in the project folder with relative paths. Raw data are in `data/raw/` (the Census API now needs a free key added as `&key=`); cleaned tables go to `data/` and outputs to `results/`. Packages: `dplyr`, `ggplot2`, `jsonlite`, `knitr`.
+
+## Data resources
+
+[1] U.S. Census Bureau. ACS 2025 1-Year, Table S1501: Educational Attainment (S1501_C02_015E/M), states, Jan.–Dec. 2025. Accessed Dec. 14, 2026. <https://api.census.gov/data/2025/acs/acs1/subject?get=NAME,S1501_C02_015E,S1501_C02_015M&for=state:*>
+
+[2] U.S. Census Bureau. ACS 2025 1-Year, Table B19013: Median Household Income, 2025 dollars (B19013_001E/M), states, Jan.–Dec. 2025. Accessed Dec. 14, 2026. <https://api.census.gov/data/2025/acs/acs1?get=NAME,B19013_001E,B19013_001M&for=state:*>
